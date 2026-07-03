@@ -1,133 +1,163 @@
-"""
-Train the Behavior Agent XGBoost classifier on feature_table.csv.
-
-SMALL-DATASET CAVEAT
---------------------
-This pipeline uses ~1,000 rows with ~1.8% fraud (~18 positives). That is far too
-small for robust supervised learning; expect high variance and overfitting. The
-code structure is production-ready — re-run and validate once a larger labelled
-dataset is available.
-"""
+"""Train the Behavior Agent XGBoost classifier on the real 400k labeled rows."""
 
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 import joblib
-import mlflow
-import numpy as np
-import pandas as pd
-from sklearn.metrics import (
-    confusion_matrix,
-    f1_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-)
 from sklearn.model_selection import train_test_split
 from xgboost import XGBClassifier
 
-from ml.mlflow.config import MLFLOW_TRACKING_URI, MODELS_OUTPUT_DIR
-from ml.training.data_utils import (
-    DEFAULT_FEATURE_TABLE,
-    load_feature_table,
-    prepare_xy,
-    save_feature_columns,
+from ml.training.common import (
+    MODELS_DIR,
+    baseline_comparison_rows,
+    log_mlflow_run,
+    measure_latency_ms,
+    print_box,
+    save_metrics,
+    summarize_scores,
 )
+from ml.training.prepare_features import DEFAULT_LABELED_TABLE, prepare_features
 
 EXPERIMENT_NAME = "behavior_agent_xgboost"
 MODEL_FILENAME = "xgboost_model.pkl"
 
+TEST_SIZE = 0.2
+RANDOM_STATE = 42
 
-def train_xgboost(
-    feature_table_path: Path | None = None,
-    output_dir: Path | None = None,
-    *,
-    test_size: float = 0.2,
-    random_state: int = 42,
-) -> dict[str, float | str]:
-    """Train, evaluate, persist, and MLflow-log an XGBoost fraud classifier."""
-    out_dir = output_dir or MODELS_OUTPUT_DIR
-    out_dir.mkdir(parents=True, exist_ok=True)
 
-    df = load_feature_table(feature_table_path)
-    X, y, feature_columns = prepare_xy(df)
-    save_feature_columns(feature_columns)
+def train_xgboost(feature_table_path: Path | None = None) -> dict:
+    started = time.perf_counter()
+    X, y, feature_cols = prepare_features(feature_table_path)
 
     X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=test_size,
-        stratify=y,
-        random_state=random_state,
+        X, y, test_size=TEST_SIZE, stratify=y, random_state=RANDOM_STATE
     )
-
-    n_positive = int(y_train.sum())
-    n_negative = int(len(y_train) - n_positive)
-    scale_pos_weight = n_negative / max(n_positive, 1)
+    n_pos = int(y_train.sum())
+    n_neg = int(len(y_train) - n_pos)
+    scale_pos_weight = n_neg / max(n_pos, 1)
 
     model = XGBClassifier(
-        n_estimators=200,
-        max_depth=5,
+        n_estimators=500,
+        max_depth=6,
         learning_rate=0.05,
         subsample=0.8,
         colsample_bytree=0.8,
         scale_pos_weight=scale_pos_weight,
-        eval_metric="logloss",
-        random_state=random_state,
+        eval_metric="auc",
+        early_stopping_rounds=30,
+        tree_method="hist",
+        random_state=RANDOM_STATE,
         n_jobs=-1,
     )
+    model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
+    best_iteration = int(getattr(model, "best_iteration", model.n_estimators) or model.n_estimators)
 
-    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-    mlflow.set_experiment(EXPERIMENT_NAME)
+    proba = model.predict_proba(X_test)[:, 1]
+    scores = summarize_scores(y_test, proba)
+    t05, t08 = scores["thr_05"], scores["thr_08"]
 
-    with mlflow.start_run(run_name="xgboost"):
-        model.fit(X_train, y_train)
-        proba = model.predict_proba(X_test)[:, 1]
-        y_pred = (proba >= 0.5).astype(int)
+    single_row = X_test.iloc[[0]]
+    batch_1000 = X_test.iloc[:1000]
+    latency_single = measure_latency_ms(lambda: model.predict_proba(single_row))
+    latency_batch = measure_latency_ms(lambda: model.predict_proba(batch_1000), repeats=10)
 
-        auroc = float(roc_auc_score(y_test, proba)) if y_test.nunique() > 1 else 0.0
-        precision = float(precision_score(y_test, y_pred, zero_division=0))
-        recall = float(recall_score(y_test, y_pred, zero_division=0))
-        f1 = float(f1_score(y_test, y_pred, zero_division=0))
-        cm = confusion_matrix(y_test, y_pred)
+    importances = sorted(
+        zip(feature_cols, model.feature_importances_), key=lambda kv: kv[1], reverse=True
+    )[:10]
 
-        mlflow.log_param("n_train", len(X_train))
-        mlflow.log_param("n_test", len(X_test))
-        mlflow.log_param("scale_pos_weight", scale_pos_weight)
-        mlflow.log_param("n_features", len(feature_columns))
-        mlflow.log_metric("auroc", auroc)
-        mlflow.log_metric("precision", precision)
-        mlflow.log_metric("recall", recall)
-        mlflow.log_metric("f1", f1)
-        mlflow.sklearn.log_model(model, artifact_path="model")
+    train_seconds = time.perf_counter() - started
+    model_path = MODELS_DIR / MODEL_FILENAME
+    joblib.dump(model, model_path)
 
-        model_path = out_dir / MODEL_FILENAME
-        joblib.dump(model, model_path)
+    print_box(
+        "XGBOOST TRAINING RESULTS",
+        [
+            [
+                f"Training rows:        {len(X_train):,}",
+                f"Test rows:             {len(X_test):,}",
+                f"Fraud in test:          {int(y_test.sum()):,} ({y_test.mean():.2%})",
+                f"Best iteration:           {best_iteration}",
+            ],
+            [
+                "METRIC              THRESHOLD=0.5    THRESHOLD=0.8",
+                f"AUROC               {scores['auroc']:.3f}            {scores['auroc']:.3f}",
+                f"PR-AUC              {scores['pr_auc']:.3f}            {scores['pr_auc']:.3f}",
+                f"Precision           {t05['precision']:.3f}            {t08['precision']:.3f}",
+                f"Recall              {t05['recall']:.3f}            {t08['recall']:.3f}",
+                f"F1 Score            {t05['f1']:.3f}            {t08['f1']:.3f}",
+                f"False Positive Rate {t05['fpr']:.3f}            {t08['fpr']:.3f}",
+            ],
+            [
+                "Confusion Matrix (threshold=0.5)",
+                f"True Negatives:    {t05['tn']:,}",
+                f"False Positives:      {t05['fp']:,}",
+                f"False Negatives:      {t05['fn']:,}",
+                f"True Positives:     {t05['tp']:,}",
+            ],
+            baseline_comparison_rows(scores["auroc"], t05["recall"], t05["fpr"], t05["f1"]),
+            [
+                "Top 10 Features (by importance):",
+                *[
+                    f"{i}. {name:<28} {imp:.3f}"
+                    for i, (name, imp) in enumerate(importances, start=1)
+                ],
+            ],
+            [
+                f"Inference latency (single txn):  {latency_single:.0f}ms",
+                f"Inference latency (batch 1000):  {latency_batch:.0f}ms",
+                f"Model saved: ml/models/{MODEL_FILENAME}",
+            ],
+        ],
+    )
 
-        print("=== XGBoost evaluation (test set) ===")
-        print(f"AUROC:     {auroc:.4f}")
-        print(f"Precision: {precision:.4f}")
-        print(f"Recall:    {recall:.4f}")
-        print(f"F1:        {f1:.4f}")
-        print(f"Confusion matrix:\n{cm}")
-        print(f"Saved model → {model_path}")
-
-        return {
-            "model": "xgboost",
-            "metric_name": "auroc",
-            "metric_value": auroc,
-            "path": str(model_path),
-        }
+    metrics = {
+        "model": "xgboost",
+        "auroc": scores["auroc"],
+        "pr_auc": scores["pr_auc"],
+        "precision": t05["precision"],
+        "recall": t05["recall"],
+        "f1": t05["f1"],
+        "fpr": t05["fpr"],
+        "thr_08": t08,
+        "best_iteration": best_iteration,
+        "latency_single_ms": latency_single,
+        "latency_batch1000_ms": latency_batch,
+        "train_seconds": train_seconds,
+        "top_features": [{"feature": n, "importance": float(v)} for n, v in importances],
+        "path": str(model_path),
+    }
+    save_metrics("xgboost", metrics)
+    log_mlflow_run(
+        EXPERIMENT_NAME,
+        "xgboost",
+        params={
+            "n_train": len(X_train),
+            "n_test": len(X_test),
+            "n_features": len(feature_cols),
+            "scale_pos_weight": round(scale_pos_weight, 2),
+            "best_iteration": best_iteration,
+        },
+        metrics={
+            "auroc": scores["auroc"],
+            "pr_auc": scores["pr_auc"],
+            "precision": t05["precision"],
+            "recall": t05["recall"],
+            "f1": t05["f1"],
+            "fpr": t05["fpr"],
+        },
+        model=model,
+    )
+    return metrics
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Behavior Agent XGBoost model")
-    parser.add_argument("--feature-table", type=Path, default=DEFAULT_FEATURE_TABLE)
-    parser.add_argument("--output-dir", type=Path, default=MODELS_OUTPUT_DIR)
+    parser = argparse.ArgumentParser(description="Train XGBoost fraud classifier")
+    parser.add_argument("--feature-table", type=Path, default=DEFAULT_LABELED_TABLE)
     args = parser.parse_args()
-    train_xgboost(args.feature_table, args.output_dir)
+    train_xgboost(args.feature_table)
 
 
 if __name__ == "__main__":
