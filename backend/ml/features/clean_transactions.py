@@ -22,13 +22,23 @@ _PRIVATE_IP_PREFIX = "10."
 _TIMESTAMP_FORMAT_MS = "%Y-%m-%d %H:%M:%S.%f"
 _TIMESTAMP_FORMAT_SEC = "%Y-%m-%d %H:%M:%S"
 
+# Nepal Standard Time offset from UTC. The data dictionary reports ~0.9% of ATM
+# records logged in UTC instead of NPT; apply this offset to normalise such
+# rows if they ever become individually identifiable (see tz_suspect below).
+NPT_UTC_OFFSET: pd.Timedelta = pd.Timedelta(hours=5, minutes=45)
+
+# Near-duplicate definition: same account + amount within this many seconds.
+DUPLICATE_WINDOW_S: float = 5.0
+
 # Structuring thresholds (just below NRB reporting limits) + fraud merchants.
 STRUCTURING_THRESHOLDS: tuple[int, ...] = (9_999, 49_999, 99_999)
 STRUCTURING_TOLERANCE: float = 600.0
 FRAUD_MERCHANT_IDS: frozenset[str] = frozenset({"MERCH-8812", "MERCH-9041", "MERCH-7712"})
 
 
-def clean_transactions(df: pd.DataFrame) -> pd.DataFrame:
+def clean_transactions(
+    df: pd.DataFrame, *, duplicate_txn_ids: frozenset[str] | None = None
+) -> pd.DataFrame:
     """Apply documented data-quality rules to a ``transactions_raw`` chunk.
 
     Parameters
@@ -36,6 +46,13 @@ def clean_transactions(df: pd.DataFrame) -> pd.DataFrame:
     df:
         Raw transactions DataFrame (a chunk is fine). The source is never
         mutated in place.
+    duplicate_txn_ids:
+        txn_ids pre-flagged by the *global* duplicate scan
+        (:func:`compute_duplicate_txn_ids`). When omitted, duplicate detection
+        falls back to the rows in ``df`` alone — fine for whole-table calls,
+        but incomplete under chunked streaming because ``transactions_raw`` is
+        not time-ordered, so members of a duplicate pair routinely land in
+        different chunks.
 
     Returns
     -------
@@ -67,19 +84,34 @@ def clean_transactions(df: pd.DataFrame) -> pd.DataFrame:
     out["is_malformed_ip"] = ip.isin(MALFORMED_IPS) | ip.str.startswith(_PRIVATE_IP_PREFIX)
 
     # --- timestamp: parse Nepal-time strings (with/without milliseconds) ---
-    # TODO: ~0.9% of ATM records may be logged in UTC instead of NPT — normalise
-    #       to NPT (UTC+5:45) if downstream analysis shows a systematic offset;
-    #       we parse values as-is here to avoid over-correcting.
     out["timestamp"] = _parse_timestamps(out["timestamp"])
 
-    # --- amount_npr: normalise mixed 2 vs 4 decimal precision to 2 dp ---
-    out["amount_npr"] = pd.to_numeric(out["amount_npr"], errors="coerce").round(2)
+    # --- timezone ambiguity: ~0.9% of ATM records are logged in UTC, not NPT ---
+    # No in-band discriminator exists for those rows (verified on the 2026-07
+    # drop: a single timestamp format across all 2M rows, txn-vs-geo_events
+    # timestamp deltas ~0 for every ATM row, uniform hour-of-day histograms
+    # across channels, and no UTC device timezones). Blind-shifting every ATM
+    # row by NPT_UTC_OFFSET would corrupt the ~99.1% that are already NPT, so
+    # we flag instead of mutate: hour-of-day / night features derived downstream
+    # carry ~0.9% noise wherever tz_suspect is True. If a future drop exposes a
+    # per-row marker (e.g. a ~+5:45 skew against geo_events timestamps), add
+    # NPT_UTC_OFFSET to exactly those rows here, before any hour derivation.
+    out["tz_suspect"] = out["channel"] == "ATM"
+
+    # --- amount_npr: normalise mixed 2 vs 4 decimal precision to 4 dp ---
+    # The data dictionary documents channel-dependent 2 vs 4 dp precision
+    # (~12% of rows) and prescribes 4 dp; rounding to 2 dp would silently
+    # destroy the documented precision on 4 dp rows.
+    out["amount_npr"] = pd.to_numeric(out["amount_npr"], errors="coerce").round(4)
 
     # --- amount_npr: flag non-positive amounts as invalid (do NOT drop) ---
     out["is_invalid_amount"] = out["amount_npr"].le(0) | out["amount_npr"].isna()
 
     # --- duplicate detection: flag (never drop) near-duplicate bursts ---
-    out["is_possible_duplicate"] = _flag_possible_duplicates(out)
+    if duplicate_txn_ids is not None:
+        out["is_possible_duplicate"] = out["txn_id"].isin(duplicate_txn_ids)
+    else:
+        out["is_possible_duplicate"] = flag_possible_duplicates(out)
 
     # --- structuring-pattern amounts (just below reporting thresholds) ---
     out["is_structuring_amount"] = _is_structuring_amount(out["amount_npr"])
@@ -111,12 +143,14 @@ def _is_structuring_amount(amount: pd.Series) -> pd.Series:
     return flag.fillna(False)
 
 
-def _flag_possible_duplicates(df: pd.DataFrame) -> pd.Series:
+def flag_possible_duplicates(df: pd.DataFrame) -> pd.Series:
     """Mark rows sharing account_id + amount_npr within ±5 seconds.
 
-    Vectorised (sort + neighbour diff) so it scales to large chunks. Detection is
-    scoped to the rows passed in — cross-chunk duplicates at the exact boundary
-    are rare and acceptable for a flag (never a drop).
+    Vectorised (sort + neighbour diff) so it scales to the full 2M-row table.
+    Detection is scoped to the rows passed in: because ``transactions_raw`` is
+    not time-ordered, calling this per chunk silently misses pairs split across
+    chunks — for streaming use, run :func:`compute_duplicate_txn_ids` once over
+    the narrow full-table columns instead.
     """
     flags = pd.Series(False, index=df.index)
     if "timestamp" not in df.columns or df["timestamp"].isna().all():
@@ -132,7 +166,7 @@ def _flag_possible_duplicates(df: pd.DataFrame) -> pd.Series:
         work["amount_npr"] == work["amount_npr"].shift()
     )
     delta_s = work["timestamp"].diff().dt.total_seconds().abs()
-    close = same_group & (delta_s <= 5)
+    close = same_group & (delta_s <= DUPLICATE_WINDOW_S)
 
     # Flag both members of each near-duplicate pair.
     dup_idx = work.index[close.to_numpy()]
@@ -140,6 +174,23 @@ def _flag_possible_duplicates(df: pd.DataFrame) -> pd.Series:
     flags.loc[dup_idx] = True
     flags.loc[prev_idx] = True
     return flags
+
+
+def compute_duplicate_txn_ids(frame: pd.DataFrame) -> frozenset[str]:
+    """Global duplicate scan over a narrow ``transactions_raw`` projection.
+
+    ``frame`` needs only [txn_id, account_id, amount_npr, timestamp] — cheap to
+    hold in full even at 2M rows, which is what makes the scan global. Raw
+    string timestamps/amounts are normalised here with the same rules as
+    :func:`clean_transactions` so pair equality matches the cleaned table.
+    Returns the txn_ids to mark ``is_possible_duplicate`` during chunked runs.
+    """
+    work = frame[["txn_id", "account_id", "amount_npr", "timestamp"]].copy()
+    if not pd.api.types.is_datetime64_any_dtype(work["timestamp"]):
+        work["timestamp"] = _parse_timestamps(work["timestamp"])
+    work["amount_npr"] = pd.to_numeric(work["amount_npr"], errors="coerce").round(4)
+    flags = flag_possible_duplicates(work)
+    return frozenset(work.loc[flags, "txn_id"].astype(str))
 
 
 def clean_geo_events(df: pd.DataFrame) -> pd.DataFrame:

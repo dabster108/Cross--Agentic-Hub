@@ -27,13 +27,27 @@ EXCLUDE_FROM_FEATURES: frozenset[str] = frozenset(
         "session_id",
         "fraud_type",
         "fraud_confidence",
-        "otp_trigger_reason",
-        "otp_final_decision",
         "rule_baseline_decision",
         "rule_triggered",
         "cust_risk_tier",
         "cust_kyc_tier",
         "is_fraud",
+    }
+)
+
+# POST-DECISION columns — do not use as model input. An OTP challenge fires
+# only after the initial risk decision has already flagged the transaction,
+# so these columns leak the decision (and hence the label) into the primary
+# fraud classifier. They stay in the feature table for the SIM-swap
+# escalation / OTP interlock logic, but must never feed the Behavior Agent
+# models trained here.
+LEAKAGE_RISK_COLS: frozenset[str] = frozenset(
+    {
+        "has_otp_log",
+        "otp_trigger_reason",
+        "otp_final_decision",
+        "otp_sim_swap_suspected",
+        "otp_failed",
     }
 )
 
@@ -53,10 +67,17 @@ def load_feature_table(path: Path | None = None) -> pd.DataFrame:
 
 
 def derive_feature_columns(df: pd.DataFrame) -> list[str]:
-    """Return numeric/boolean model feature column names."""
+    """Return numeric/boolean model feature column names.
+
+    Post-decision OTP columns are excluded (``LEAKAGE_RISK_COLS``); the
+    ``otp_`` prefix check also catches any future OTP-derived columns (e.g.
+    one-hot expansions) before they can leak into training.
+    """
     cols: list[str] = []
     for col in df.columns:
-        if col in EXCLUDE_FROM_FEATURES:
+        if col in EXCLUDE_FROM_FEATURES or col in LEAKAGE_RISK_COLS:
+            continue
+        if col.startswith("otp_"):
             continue
         dtype = df[col].dtype
         if pd.api.types.is_bool_dtype(dtype):

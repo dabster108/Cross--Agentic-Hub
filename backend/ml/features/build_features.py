@@ -24,6 +24,7 @@ from ml.features.clean_transactions import (
     FRAUD_MERCHANT_IDS,  # noqa: F401  (re-exported for callers/tests)
     clean_otp_logs,
     clean_transactions,
+    compute_duplicate_txn_ids,
 )
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -173,6 +174,10 @@ class _Lookups:
 
     @staticmethod
     def _load_otp(root: Path) -> pd.DataFrame:
+        # POST-DECISION source: OTP events exist only for transactions the
+        # initial risk decision already flagged. Joined for the SIM-swap /
+        # OTP interlock logic — never as primary-model input (see
+        # ml.training.data_utils.LEAKAGE_RISK_COLS).
         otp = clean_otp_logs(pd.read_csv(root / "otp_logs.csv"))
         otp = otp.groupby("txn_id", as_index=True).first()
         otp = otp[["trigger_reason", "final_decision", "sim_swap_suspected"]].rename(
@@ -216,6 +221,31 @@ def scan_categories(root: Path) -> tuple[dict[str, list[str]], dict[str, int]]:
     return cats, txn_type_encoding
 
 
+def scan_duplicate_txn_ids(root: Path, chunksize: int = DEFAULT_CHUNKSIZE) -> frozenset[str]:
+    """Flag near-duplicate txn_ids with one narrow pass over the full table.
+
+    ``transactions_raw`` is not sorted by time or account, so members of a
+    duplicate pair (same account + amount within 5s) routinely land in
+    different processing chunks — per-chunk detection silently misses them.
+    Like :func:`scan_categories`, this reads only the columns it needs, so the
+    transient frame stays well inside the memory envelope already used by the
+    side-table lookups; only the (small) flagged id-set is kept afterwards.
+    """
+    cols = ["txn_id", "account_id", "amount_npr", "timestamp"]
+    parts = [
+        chunk
+        for chunk in pd.read_csv(
+            root / "transactions_raw.csv", usecols=cols, chunksize=chunksize
+        )
+    ]
+    narrow = pd.concat(parts, ignore_index=True)
+    del parts
+    dup_ids = compute_duplicate_txn_ids(narrow)
+    del narrow
+    gc.collect()
+    return dup_ids
+
+
 # =============================================================================
 # Per-chunk feature engineering
 # =============================================================================
@@ -224,8 +254,15 @@ def process_chunk(
     lookups: _Lookups,
     categories: dict[str, list[str]],
     txn_type_encoding: dict[str, int],
+    duplicate_txn_ids: frozenset[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Clean + engineer features for one transaction chunk.
+
+    Parameters
+    ----------
+    duplicate_txn_ids:
+        Output of :func:`scan_duplicate_txn_ids`; when provided, duplicate
+        flags come from the global scan instead of chunk-local detection.
 
     Returns
     -------
@@ -233,10 +270,11 @@ def process_chunk(
         The engineered feature frame and the cleaned raw-transaction frame
         (so callers can persist ``transactions_raw_cleaned.csv`` in one pass).
     """
-    cleaned = clean_transactions(chunk)
+    cleaned = clean_transactions(chunk, duplicate_txn_ids=duplicate_txn_ids)
     df = cleaned.copy()
 
-    # --- temporal features (NPT parsed as-is; see clean_transactions TODO) ---
+    # --- temporal features (NPT; tz_suspect marks ATM rows whose hour may be
+    # UTC-shifted — see the timezone note in clean_transactions) ---
     ts = df["timestamp"]
     df["hour_of_day"] = ts.dt.hour
     df["day_of_week"] = ts.dt.dayofweek
@@ -268,6 +306,39 @@ def process_chunk(
     df["dev_locale_mismatch"] = (df["dev_locale"] == "en_US") & (
         df["geo_ip_country"] == "Nepal"
     )
+
+    # --- documented hidden-pattern flags (explicit so the model need not infer) ---
+    # Pattern 4 (~40x fraud lift): rooted/jailbroken device with an en_US
+    # locale transacting from a Nepali IP. dev_locale_mismatch above captures
+    # only the locale/IP half — without the rooted requirement it is a much
+    # weaker signal, so this flag is separate.
+    df["is_rooted_en_us_np_ip"] = (
+        df["dev_is_rooted"].eq(True)
+        & (df["dev_locale"] == "en_US")
+        & (df["geo_ip_country"] == "Nepal")
+    )
+    # Pattern 5 (~8x lift): dormancy break immediately followed by an amount
+    # far above the account's norm (z-score > 3).
+    df["is_dormancy_large_transfer"] = df["vel_dormancy_break"].eq(True) & (
+        df["vel_z_score_amount"] > 3
+    )
+    # Pattern 6 (~8.3x lift): beneficiary added <24h before a transfer. No
+    # source table carries a beneficiary-add timestamp (geo_events only has
+    # prev_txn_time_delta_min; account_graph_edges has is_first_transfer_to_target
+    # but no add time), so the closest proxy is: first-ever transfer to this
+    # counterparty AND account active within the last 24h. NOTE: in the current
+    # drop prev_txn_time_delta_min is capped at 1440, so the time clause only
+    # discriminates once future data carries uncapped deltas.
+    df["is_new_beneficiary_recent"] = df["vel_new_counterparty_flag"].eq(True) & (
+        df["geo_prev_txn_time_delta_min"] < 1440
+    )
+
+    # --- OTP columns: POST-DECISION, do not use as model input ---
+    # An OTP challenge fires only after the initial risk decision has flagged
+    # the transaction, so every otp_* column (and has_otp_log) leaks the
+    # decision into any model trained on it. They are kept in the table for
+    # the SIM-swap escalation / OTP interlock logic; training code must
+    # exclude them via ml.training.data_utils.LEAKAGE_RISK_COLS.
     df["has_otp_log"] = df["has_otp_log"].eq(True)
     df["otp_sim_swap_suspected"] = df["otp_sim_swap_suspected"].eq(True)
     df["otp_final_decision"] = df["otp_final_decision"].fillna("NONE")
@@ -322,6 +393,7 @@ def build_feature_table(
     """
     root = data_dir or DEFAULT_DATA_DIR
     categories, txn_type_encoding = scan_categories(root)
+    duplicate_txn_ids = scan_duplicate_txn_ids(root, chunksize=chunksize)
     lookups = _Lookups(root)
 
     total_rows = 0
@@ -339,7 +411,9 @@ def build_feature_table(
     iterator = tqdm(reader, desc="feature chunks", unit="chunk") if progress else reader
 
     for chunk in iterator:
-        features, cleaned = process_chunk(chunk, lookups, categories, txn_type_encoding)
+        features, cleaned = process_chunk(
+            chunk, lookups, categories, txn_type_encoding, duplicate_txn_ids
+        )
 
         if feature_columns is None:
             feature_columns = features.columns.tolist()
