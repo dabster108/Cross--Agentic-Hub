@@ -22,6 +22,9 @@ dependencies = [
     "uvicorn>=0.47.0",
     "xgboost>=3.2.0",
     "neo4j>=6.2.0",
+    "seaborn>=0.13.2",
+    "psutil>=7.2.2",
+    "tqdm>=4.68.2",
 ]
 
 [dependency-groups]
